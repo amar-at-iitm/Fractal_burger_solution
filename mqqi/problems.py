@@ -51,6 +51,13 @@ def cole_analytic_solution(
         a_0 = 2 * int_0^1 exp(-R / (2 * pi) * (1 - cos(pi * eta))) d eta
         a_n = 2 * int_0^1 exp(-R / (2 * pi) * (1 - cos(pi * eta))) * cos(n * pi * eta) d eta
 
+    For moderate-to-high Reynolds numbers (R >= 250), the Fourier-Bessel series suffers
+    from catastrophic floating-point cancellation in the denominator near x = 1 because
+    exp(-R / (2 * pi) * (1 - cos(pi * x))) falls below machine epsilon relative to a_0.
+    In that regime, this function automatically evaluates the mathematically equivalent
+    Cole-Hopf heat-kernel integral in log-space (via the log-sum-exp trick), which is
+    free of overflow/underflow for arbitrarily large R.
+
     Parameters
     ----------
     x : np.ndarray
@@ -60,15 +67,26 @@ def cole_analytic_solution(
     R : float
         Reynolds number.
     n_terms : int, default=120
-        Number of Fourier series terms.
+        Number of Fourier series terms (used when R < 250).
     n_quad : int, default=2000
-        Number of quadrature nodes for computing Fourier-Bessel coefficients.
+        Number of quadrature nodes for computing Fourier-Bessel coefficients (when R < 250).
 
     Returns
     -------
     u : np.ndarray
         Analytical solution values at coordinates x.
     """
+    x_arr = np.asarray(x, dtype=float)
+    if t <= 0.0:
+        u = np.sin(np.pi * x_arr)
+        if x_arr.ndim > 0 and len(x_arr) > 0:
+            u = u.copy()
+            u[np.isclose(x_arr, 0.0) | np.isclose(x_arr, 1.0)] = 0.0
+        return u
+
+    if R >= 250.0:
+        return cole_analytic_solution_stable(x_arr, t, R)
+
     eta = np.linspace(0.0, 1.0, n_quad)
     deta = 1.0 / (n_quad - 1)
 
@@ -82,8 +100,8 @@ def cole_analytic_solution(
     # a_0 = 2 * int_0^1 ...
     a0 = 2.0 * np.sum(integrand_base * weights) * deta
 
-    num = np.zeros_like(x, dtype=float)
-    den = np.full_like(x, 0.5 * a0, dtype=float)
+    num = np.zeros_like(x_arr, dtype=float)
+    den = np.full_like(x_arr, 0.5 * a0, dtype=float)
 
     for n in range(1, n_terms + 1):
         cos_n_eta = np.cos(n * np.pi * eta)
@@ -93,10 +111,61 @@ def cole_analytic_solution(
         if decay < 1e-18:
             break
 
-        num += n * an * decay * np.sin(n * np.pi * x)
-        den += an * decay * np.cos(n * np.pi * x)
+        num += n * an * decay * np.sin(n * np.pi * x_arr)
+        den += an * decay * np.cos(n * np.pi * x_arr)
 
     return (2.0 * np.pi / R) * (num / den)
+
+
+def cole_analytic_solution_stable(
+    x: np.ndarray, t: float, R: float, n_quad_kernel: int = 80001
+) -> np.ndarray:
+    """
+    Numerically stable Cole-Hopf exact analytical solution for Burgers' equation
+    at arbitrary Reynolds numbers R (including R = 1000 and R = 10,000), using the
+    exact 1D heat-kernel integral representation on R with 2-periodic odd extension
+    of u(x, 0) = sin(pi * x):
+
+        u(x, t) = [ int_{-inf}^{inf} ((x - s) / t) * exp(-Phi(x, s, t)) ds ] /
+                  [ int_{-inf}^{inf} exp(-Phi(x, s, t)) ds ]
+
+    where:
+        Phi(x, s, t) = (x - s)^2 / (4 * nu * t) + (R / (2 * pi)) * (1 - cos(pi * s)),
+        nu = 1 / R.
+
+    Evaluating (-Phi - max_s(-Phi)) in log-space completely eliminates floating-point
+    cancellation and overflow/underflow for all R > 0.
+    """
+    x_arr = np.asarray(x, dtype=float)
+    scalar_input = x_arr.ndim == 0
+    x_flat = np.atleast_1d(x_arr).astype(float)
+
+    if t <= 0.0:
+        u_out = np.sin(np.pi * x_flat)
+        u_out[np.isclose(x_flat, 0.0) | np.isclose(x_flat, 1.0)] = 0.0
+        return float(u_out[0]) if scalar_input else u_out.reshape(x_arr.shape)
+
+    nu = 1.0 / R
+    sigma = np.sqrt(2.0 * nu * t)
+    # 12 standard deviations of the Gaussian heat kernel or at least 2.5 half-periods
+    L = max(2.5, 12.0 * sigma)
+    s_grid = np.linspace(-L, L, n_quad_kernel)
+
+    u_out = np.zeros_like(x_flat, dtype=float)
+    for idx, xi in enumerate(x_flat):
+        if np.isclose(xi, 0.0) or np.isclose(xi, 1.0):
+            u_out[idx] = 0.0
+            continue
+        s = xi + s_grid
+        log_w = -(s_grid**2) / (4.0 * nu * t) - (R / (2.0 * np.pi)) * (1.0 - np.cos(np.pi * s))
+        log_w -= np.max(log_w)
+        w = np.exp(log_w)
+        # Trapezoidal weights at endpoints
+        w[0] *= 0.5
+        w[-1] *= 0.5
+        u_out[idx] = np.sum(((xi - s) / t) * w) / np.sum(w)
+
+    return float(u_out[0]) if scalar_input else u_out.reshape(x_arr.shape)
 
 
 # Predefined benchmark configurations
